@@ -72,28 +72,37 @@ function dayWords(fraction: number): string {
   return `${Math.round(s / 86400)} days`;
 }
 
-/** Where the overlay panels leave the canvas free, in logical x (measured from the live DOM). */
 /**
- * The largest close-up scale that fits under the readouts panel (and in half the stage's width),
- * or Infinity when the panels are stacked below the canvas (narrow screens).
+ * Room for the close-up in the right-hand column: the height from the top of the readouts panel
+ * to the bottom of the stage, the readouts' own height, and half the stage's width. Null when the
+ * panels are stacked below the canvas (narrow screens).
  */
-function closeUpFit(canvas: HTMLCanvasElement): number {
+type Room = { column: number; readoutsH: number; maxW: number };
+
+function closeUpRoom(canvas: HTMLCanvasElement): Room | null {
   const stage = canvas.closest(".stage");
   const readouts = stage?.querySelector(".stage-readouts");
   if (!stage || !readouts) {
-    return Infinity;
+    return null;
   }
   const sr = stage.getBoundingClientRect();
   const rr = readouts.getBoundingClientRect();
   const cr = canvas.getBoundingClientRect();
   if (!(rr.bottom > cr.top && rr.top < cr.bottom && rr.left < cr.right)) {
-    return Infinity;
+    return null;
   }
   // Inset: 12 px from the bottom, 6 px padding top and 2 px bottom, and a 10 px gap below the readouts.
-  const availH = sr.bottom - rr.bottom - 12 - 8 - 10;
-  const availW = sr.width * 0.5;
-  return Math.max(1, Math.min(availH / CLOSE_H, availW / CLOSE_W));
+  return { column: sr.bottom - rr.top - 12 - 8 - 10, readoutsH: rr.height, maxW: sr.width * 0.5 };
 }
+
+/** The largest close-up scale that fits under readouts of height h. */
+function fitUnder(room: Room, h: number): number {
+  return Math.max(1, Math.min((room.column - h) / CLOSE_H, room.maxW / CLOSE_W));
+}
+
+/** Big readouts when the close-up is this large; the switch back waits until it is clearly smaller. */
+const BIG_ON = 1.35;
+const BIG_OFF = 1.25;
 
 function freeBand(canvas: HTMLCanvasElement): { left: number; right: number } {
   const stage = canvas.closest(".stage");
@@ -147,6 +156,7 @@ export function StarLivesCanvas({ host }: Props): JSX.Element {
   const [uiRate, setUiRate] = useState(0);
   const [closeSize, setCloseSize] = useState<CloseSize>("2");
   const [closeScale, setCloseScale] = useState(1);
+  const [bigReadouts, setBigReadouts] = useState(false);
 
   useCanvasBackingStore([closeRef]);
 
@@ -165,7 +175,14 @@ export function StarLivesCanvas({ host }: Props): JSX.Element {
     scrubbing: false,
     /** Wall-clock time until which the smart clock holds still, so a supernova can sink in. */
     holdUntil: 0,
-    closeScale: 1
+    closeScale: 1,
+    /**
+     * Big readouts make the panel taller, which leaves less room for the close-up. Deciding from the
+     * close-up's current size alone flips back and forth, so remember the panel's height in each
+     * style and switch only if the close-up would still be large with the big panel in place.
+     */
+    big: false,
+    readH: { small: 0, large: 0, key: "" }
   });
 
   useEffect(() => {
@@ -188,7 +205,27 @@ export function StarLivesCanvas({ host }: Props): JSX.Element {
       if (canvas && now - lastMeasure > 200) {
         lastMeasure = now;
         st.band = freeBand(canvas);
-        const scale = Math.min(CLOSE_REQUEST[live.current.closeSize], closeUpFit(canvas));
+        const request = CLOSE_REQUEST[live.current.closeSize];
+        const room = closeUpRoom(canvas);
+        let scale = request;
+        let big = request > BIG_ON;
+        if (room) {
+          // The panel's contents change with the view and the stars shown: forget old heights then.
+          const key = `${s.view}|${s.tracks.length}`;
+          if (st.readH.key !== key) {
+            st.readH = { small: 0, large: 0, key };
+          }
+          st.readH[st.big ? "large" : "small"] = room.readoutsH;
+          const hSmall = st.readH.small || room.readoutsH / 1.35;
+          const hLarge = st.readH.large || room.readoutsH * 1.35;
+          const largeFit = Math.min(request, fitUnder(room, hLarge));
+          big = largeFit > (st.big ? BIG_OFF : BIG_ON);
+          scale = big ? largeFit : Math.min(request, fitUnder(room, hSmall));
+        }
+        if (big !== st.big) {
+          st.big = big;
+          setBigReadouts(big);
+        }
         if (Math.abs(scale - st.closeScale) > 0.02) {
           st.closeScale = scale;
           setCloseScale(scale);
@@ -466,7 +503,6 @@ export function StarLivesCanvas({ host }: Props): JSX.Element {
 
   const followState = starAt(follow, uiT);
   // The readouts panel matches the close-up's width (canvas + 12 px inset padding − 24 px own padding).
-  const bigReadouts = closeScale > 1.3;
   const readouts = (
     <div
       className={`sl-readouts${bigReadouts ? " is-large" : ""}`}
